@@ -1,298 +1,438 @@
 // Package gcsfilestore provides a file system implementation for Google Cloud Storage.
-// It allows to interact with GCS objects as if they were local files.
+// It allows interacting with GCS objects using the yaaf-common files interfaces.
 package gcsfilestore
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"strings"
+	"sync"
 
 	"cloud.google.com/go/storage"
 
 	fs "github.com/go-yaaf/yaaf-common/files"
 )
 
+const maxPreallocReadSize = 64 << 20 // 64 MiB
+
+var _ fs.IFile = (*GcsFile)(nil)
+
 // GcsFile is a concrete implementation of fs.IFile for Google Cloud Storage.
-// It provides methods to read, write, and manage files in a GCS bucket.
+// It provides methods to read, write, and manage objects in a GCS bucket.
 //
 // IMPORTANT: To use GCS from a local machine, you must first set up authentication by creating a service account
 // and setting the GOOGLE_APPLICATION_CREDENTIALS environment variable.
 // See https://cloud.google.com/storage/docs/reference/libraries#client-libraries-install-go for more details.
 type GcsFile struct {
-	uri      string
-	path     string
-	gsClient *storage.Client
-	context  context.Context
-
-	reader *storage.Reader
-	writer *storage.Writer
+	mu          sync.Mutex
+	uri         string
+	gsClient    *storage.Client
+	ownsClient  bool
+	maxReadSize int64
+	reader      *storage.Reader
+	writer      *storage.Writer
 }
 
 // NewGcsFile creates a new GcsFile instance for the given GCS URI.
-// The URI should be in the format "gs://<bucket-name>/<object-name>".
-func NewGcsFile(uri string) fs.IFile {
-	ctx := context.Background()
-	return &GcsFile{uri: uri, context: ctx}
-}
-
-// URI returns the resource URI with the "gs" schema.
-func (t *GcsFile) URI() string {
-	return t.uri
-}
-
-// Close closes the underlying GCS client connection.
-// It's important to call this method when you're done with the file to release resources.
-func (t *GcsFile) Close() error {
-	if t.gsClient != nil {
-		return t.gsClient.Close()
-	} else {
-		return nil
+// The URI should be in the format "gs://<bucket-name>/<object-name>" or "gcs://<bucket-name>/<object-name>".
+// Optional configuration can be supplied with WithClient and WithMaxReadSize.
+func NewGcsFile(uri string, opts ...Option) fs.IFile {
+	cfg := applyOptions(opts)
+	return &GcsFile{
+		uri:         uri,
+		gsClient:    cfg.client,
+		ownsClient:  cfg.client == nil,
+		maxReadSize: cfg.maxReadSize,
 	}
 }
 
-// Read implements the io.Reader interface. It reads data from the GCS object into the provided byte slice.
-func (t *GcsFile) Read(p []byte) (int, error) {
-	// ensure client
-	if er := t.ensureClient(); er != nil {
-		return 0, er
-	}
+// URI returns the resource URI.
+func (f *GcsFile) URI() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.uri
+}
 
-	if t.reader != nil {
-		return t.reader.Read(p)
+// Close closes any open reader, writer, and the underlying GCS client if owned by this GcsFile.
+// Caller-supplied clients passed via WithClient are not closed.
+// It is safe to call Close multiple times. Calling Close commits any pending data written via Write.
+func (f *GcsFile) Close() error {
+	f.mu.Lock()
+	w := f.writer
+	r := f.reader
+	cli := f.gsClient
+	owns := f.ownsClient
+	f.writer = nil
+	f.reader = nil
+	if owns {
+		f.gsClient = nil
 	}
+	f.mu.Unlock()
 
-	// If reader is not open
-	if bucket, object, err := parseUri(t.uri); err != nil {
+	var errs []error
+	if w != nil {
+		if err := w.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close gcs writer: %w", err))
+		}
+	}
+	if r != nil {
+		if err := r.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close gcs reader: %w", err))
+		}
+	}
+	if owns && cli != nil {
+		if err := cli.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close gcs client: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Read implements io.Reader by reading data from the GCS object into p.
+func (f *GcsFile) Read(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	cli, err := f.ensureClientLocked()
+	if err != nil {
 		return 0, err
-	} else {
-		t.reader, err = t.gsClient.Bucket(bucket).Object(object).NewReader(t.context)
+	}
+
+	if f.reader == nil {
+		bucket, object, err := parseObjectURI(f.uri)
 		if err != nil {
 			return 0, err
 		}
-		return t.reader.Read(p)
+		f.reader, err = cli.Bucket(bucket).Object(object).NewReader(context.Background())
+		if err != nil {
+			return 0, fmt.Errorf("open reader for object %q in bucket %q: %w", object, bucket, err)
+		}
 	}
+	return f.reader.Read(p)
 }
 
-// Write implements the io.Writer interface. It writes data from the provided byte slice to the GCS object.
-func (t *GcsFile) Write(p []byte) (int, error) {
-	// ensure client
-	if er := t.ensureClient(); er != nil {
-		return 0, er
-	}
+// Write implements io.Writer by writing data from p to the GCS object.
+// Call Close to finalize and commit the uploaded object.
+func (f *GcsFile) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	if t.writer != nil {
-		return t.writer.Write(p)
-	}
-
-	// If reader is not open
-	if bucket, object, err := parseUri(t.uri); err != nil {
+	cli, err := f.ensureClientLocked()
+	if err != nil {
 		return 0, err
-	} else {
-		t.writer = t.gsClient.Bucket(bucket).Object(object).NewWriter(t.context)
-		if t.writer == nil {
-			return 0, fmt.Errorf("could not create writer")
-		}
-		return t.writer.Write(p)
 	}
+
+	if f.writer == nil {
+		bucket, object, err := parseObjectURI(f.uri)
+		if err != nil {
+			return 0, err
+		}
+		f.writer = cli.Bucket(bucket).Object(object).NewWriter(context.Background())
+	}
+	return f.writer.Write(p)
 }
 
 // ReadAll reads the entire content of the GCS object into a byte slice.
-func (t *GcsFile) ReadAll() ([]byte, error) {
-	// ensure client
-	if err := t.ensureClient(); err != nil {
-		return nil, err
-	}
-
-	// Get bucket and object from path
-	bucket, object, err := parseUri(t.uri)
+// It returns ErrFileTooLarge (wrapped) if the object exceeds the configured maximum read size
+// (DefaultMaxReadSize unless overridden with WithMaxReadSize).
+func (f *GcsFile) ReadAll(ctx context.Context) ([]byte, error) {
+	ctx = normalizeContext(ctx)
+	cli, uri, err := f.clientAndURI(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	rc, err := t.gsClient.Bucket(bucket).Object(object).NewReader(t.context)
+	bucket, object, err := parseObjectURI(uri)
 	if err != nil {
 		return nil, err
+	}
+
+	rc, err := cli.Bucket(bucket).Object(object).NewReader(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("open reader for object %q in bucket %q: %w", object, bucket, err)
 	}
 	defer func() { _ = rc.Close() }()
 
-	data, err := io.ReadAll(rc)
-	if err != nil {
-		return nil, err
+	if f.maxReadSize > 0 && rc.Attrs.Size > 0 && !rc.Attrs.Decompressed && rc.Attrs.Size > f.maxReadSize {
+		return nil, fmt.Errorf("read object %q from bucket %q (%d bytes): %w", object, bucket, rc.Attrs.Size, ErrFileTooLarge)
+	}
+
+	var r io.Reader = rc
+	if f.maxReadSize > 0 {
+		r = io.LimitReader(rc, f.maxReadSize+1)
+	}
+
+	preallocCap := int64(maxPreallocReadSize)
+	if f.maxReadSize > 0 && f.maxReadSize < preallocCap {
+		preallocCap = f.maxReadSize
+	}
+
+	var data []byte
+	if rc.Attrs.Size > 0 && !rc.Attrs.Decompressed && rc.Attrs.Size <= preallocCap {
+		buf := bytes.NewBuffer(make([]byte, 0, rc.Attrs.Size))
+		if _, err = io.Copy(buf, r); err != nil {
+			return nil, fmt.Errorf("read object %q from bucket %q: %w", object, bucket, err)
+		}
+		data = buf.Bytes()
+	} else {
+		data, err = io.ReadAll(r)
+		if err != nil {
+			return nil, fmt.Errorf("read object %q from bucket %q: %w", object, bucket, err)
+		}
+	}
+
+	if f.maxReadSize > 0 && int64(len(data)) > f.maxReadSize {
+		return nil, fmt.Errorf("read object %q from bucket %q: %w", object, bucket, ErrFileTooLarge)
 	}
 	return data, nil
 }
 
-// WriteAll writes the entire content of the byte slice to the GCS object.
-func (t *GcsFile) WriteAll(b []byte) (int, error) {
-	// ensure client
-	if er := t.ensureClient(); er != nil {
-		return 0, er
-	}
-
-	// Get bucket and object from path
-	bucket, object, err := parseUri(t.uri)
+// WriteAll writes the entire content of b to the GCS object, overwriting any existing content.
+// It returns the number of bytes written and any error encountered.
+func (f *GcsFile) WriteAll(ctx context.Context, b []byte) (int, error) {
+	ctx = normalizeContext(ctx)
+	cli, uri, err := f.clientAndURI(ctx)
 	if err != nil {
 		return 0, err
 	}
 
-	wc := t.gsClient.Bucket(bucket).Object(object).NewWriter(t.context)
+	bucket, object, err := parseObjectURI(uri)
+	if err != nil {
+		return 0, err
+	}
 
-	r := bytes.NewReader(b)
-	if written, er := io.Copy(wc, r); er != nil {
-		return int(written), er
+	writeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	wc := cli.Bucket(bucket).Object(object).NewWriter(writeCtx)
+	n, err := wc.Write(b)
+	if err != nil {
+		cancel()
+		_ = wc.Close()
+		return n, fmt.Errorf("write object %q to bucket %q: %w", object, bucket, err)
 	}
 	if err := wc.Close(); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("close writer for object %q in bucket %q: %w", object, bucket, err)
 	}
-	return 0, nil
+	return n, nil
 }
 
-// Exists checks if the GCS object exists.
-func (t *GcsFile) Exists() bool {
-	// ensure client
-	if er := t.ensureClient(); er != nil {
-		return false
-	}
-
-	// Get bucket and object from path
-	bucket, object, err := parseUri(t.uri)
+// Exists checks whether the GCS object exists.
+func (f *GcsFile) Exists(ctx context.Context) bool {
+	ctx = normalizeContext(ctx)
+	cli, uri, err := f.clientAndURI(ctx)
 	if err != nil {
 		return false
 	}
 
-	ctx := context.Background()
-	client, err := storage.NewClient(ctx)
+	bucket, object, err := parseObjectURI(uri)
 	if err != nil {
 		return false
 	}
-	defer func() { _ = client.Close() }()
 
-	_, err = client.Bucket(bucket).Object(object).Attrs(ctx)
+	_, err = cli.Bucket(bucket).Object(object).Attrs(ctx)
 	return err == nil
 }
 
-// Rename changes the name of the GCS object.
-// The pattern can be a simple string or a template using {{path}}, {{file}}, and {{ext}}.
-func (t *GcsFile) Rename(pattern string) (string, error) {
-	// ensure client
-	if er := t.ensureClient(); er != nil {
-		return "", er
-	}
-
-	// Get bucket and object from path
-	bucket, object, err := parseUri(t.uri)
+// Rename copies the GCS object to a new location and deletes the original object.
+// The pattern can be a full GCS URI or a template using {{path}}, {{file}}, and {{ext}}
+// populated from the current file's URI.
+func (f *GcsFile) Rename(ctx context.Context, pattern string) (string, error) {
+	ctx = normalizeContext(ctx)
+	cli, uri, err := f.clientAndURI(ctx)
 	if err != nil {
 		return "", err
 	}
 
-	// create new path based on pattern
-	_, newPath, newFile, newExt, er := fs.ParseUri(pattern)
-	if er != nil {
-		return "", er
-	}
-	newUri := pattern
-	newUri = strings.ReplaceAll(newUri, "{{path}}", newPath)
-	newUri = strings.ReplaceAll(newUri, "{{file}}", newFile)
-	newUri = strings.ReplaceAll(newUri, "{{ext}}", newExt)
-
-	// Get bucket and object from path
-	newBucket, newObject, err := parseUri(newUri)
+	bucket, object, err := parseObjectURI(uri)
 	if err != nil {
 		return "", err
 	}
 
-	src := t.gsClient.Bucket(bucket).Object(object)
-	dst := t.gsClient.Bucket(newBucket).Object(newObject)
-
-	if _, err = dst.CopierFrom(src).Run(t.context); err != nil {
-		return "", fmt.Errorf("Object(%q).CopierFrom(%q).Run: %v", newObject, object, err)
-	}
-	if err = src.Delete(t.context); err != nil {
-		return "", fmt.Errorf("Object(%q).Delete: %v", object, err)
+	_, oldPath, oldFile, oldExt, err := fs.ParseUri(uri)
+	if err != nil {
+		return "", fmt.Errorf("parse source uri %q: %w", uri, err)
 	}
 
-	t.uri = newUri
-	return newUri, nil
+	replacer := strings.NewReplacer(
+		"{{path}}", oldPath,
+		"{{file}}", oldFile,
+		"{{ext}}", oldExt,
+	)
+	newURI := replacer.Replace(pattern)
+
+	newBucket, newObject, err := parseObjectURI(newURI)
+	if err != nil {
+		return "", fmt.Errorf("invalid rename target uri %q: %w", newURI, err)
+	}
+
+	if newBucket == bucket && newObject == object {
+		return newURI, nil
+	}
+
+	f.mu.Lock()
+	w := f.writer
+	r := f.reader
+	f.writer = nil
+	f.reader = nil
+	f.mu.Unlock()
+
+	if w != nil {
+		if err := w.Close(); err != nil {
+			if r != nil {
+				_ = r.Close()
+			}
+			return "", fmt.Errorf("close gcs writer before rename: %w", err)
+		}
+	}
+	if r != nil {
+		_ = r.Close()
+	}
+
+	src := cli.Bucket(bucket).Object(object)
+	dst := cli.Bucket(newBucket).Object(newObject)
+
+	if _, err = dst.CopierFrom(src).Run(ctx); err != nil {
+		return "", fmt.Errorf("copy object %q in bucket %q to %q in bucket %q: %w", object, bucket, newObject, newBucket, err)
+	}
+	if err = src.Delete(ctx); err != nil {
+		return "", fmt.Errorf("delete source object %q from bucket %q: %w", object, bucket, err)
+	}
+
+	f.mu.Lock()
+	f.uri = newURI
+	f.mu.Unlock()
+
+	return newURI, nil
 }
 
-// Delete deletes the GCS object.
-func (t *GcsFile) Delete() error {
-	// ensure client
-	if er := t.ensureClient(); er != nil {
-		return er
-	}
-
-	// Get bucket and object from path
-	bucket, object, err := parseUri(t.uri)
+// Delete removes the GCS object.
+func (f *GcsFile) Delete(ctx context.Context) error {
+	ctx = normalizeContext(ctx)
+	cli, uri, err := f.clientAndURI(ctx)
 	if err != nil {
 		return err
 	}
 
-	return t.gsClient.Bucket(bucket).Object(object).Delete(t.context)
-}
-
-// Copy copies the content of the GCS object to the provided io.WriteCloser.
-func (t *GcsFile) Copy(wc io.WriteCloser) (int64, error) {
-	// ensure client
-	if er := t.ensureClient(); er != nil {
-		return 0, er
+	bucket, object, err := parseObjectURI(uri)
+	if err != nil {
+		return err
 	}
 
-	bucket, object, err := parseUri(t.uri)
+	if err = cli.Bucket(bucket).Object(object).Delete(ctx); err != nil {
+		return fmt.Errorf("delete object %q from bucket %q: %w", object, bucket, err)
+	}
+	return nil
+}
+
+// Copy copies the content of the GCS object to the provided io.WriteCloser and closes wc before returning.
+func (f *GcsFile) Copy(ctx context.Context, wc io.WriteCloser) (written int64, err error) {
+	if wc == nil {
+		return 0, fmt.Errorf("destination writer is nil")
+	}
+	defer func() {
+		if cerr := wc.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("close destination writer: %w", cerr)
+		}
+	}()
+
+	ctx = normalizeContext(ctx)
+	cli, uri, err := f.clientAndURI(ctx)
 	if err != nil {
 		return 0, err
 	}
 
-	if reader, er := t.gsClient.Bucket(bucket).Object(object).NewReader(t.context); er != nil {
-		return 0, er
-	} else {
-		written, cErr := io.Copy(wc, reader)
-		_ = reader.Close()
-		_ = wc.Close()
-		return written, cErr
+	bucket, object, err := parseObjectURI(uri)
+	if err != nil {
+		return 0, err
 	}
+
+	rc, err := cli.Bucket(bucket).Object(object).NewReader(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("open reader for object %q in bucket %q: %w", object, bucket, err)
+	}
+	defer func() {
+		if cerr := rc.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("close reader for object %q in bucket %q: %w", object, bucket, cerr)
+		}
+	}()
+
+	written, err = io.Copy(wc, rc)
+	if err != nil {
+		return written, fmt.Errorf("copy object %q from bucket %q: %w", object, bucket, err)
+	}
+	return written, nil
 }
 
-// getReader returns an io.ReadCloser for the GCS object.
-func (t *GcsFile) getReader() (io.ReadCloser, error) {
-	if bucket, object, er := parseUri(t.uri); er != nil {
-		return nil, er
-	} else {
-		return t.gsClient.Bucket(bucket).Object(object).NewReader(t.context)
+// ensureClientLocked initializes the GCS client if needed. Caller must hold f.mu.
+// Always uses context.Background() because storage.Client retains its creation context.
+func (f *GcsFile) ensureClientLocked() (*storage.Client, error) {
+	if f.gsClient != nil {
+		return f.gsClient, nil
 	}
+	cli, err := storage.NewClient(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("create gcs client: %w", err)
+	}
+	f.gsClient = cli
+	return cli, nil
 }
 
-// getWriter returns an io.WriteCloser for the GCS object.
-func (t *GcsFile) getWriter() (io.WriteCloser, error) {
-	if bucket, object, er := parseUri(t.uri); er != nil {
-		return nil, er
-	} else {
-		return t.gsClient.Bucket(bucket).Object(object).NewWriter(t.context), nil
+// clientAndURI validates ctx, ensures the GCS client is initialized, and returns the client and current URI.
+func (f *GcsFile) clientAndURI(ctx context.Context) (*storage.Client, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cli, err := f.ensureClientLocked()
+	if err != nil {
+		return nil, "", err
+	}
+	return cli, f.uri, nil
 }
 
-// ensureClient ensures that the GCS client is initialized.
-func (t *GcsFile) ensureClient() error {
-	if t.gsClient != nil {
-		return nil
+func normalizeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
 	}
-	if cli, err := storage.NewClient(t.context); err != nil {
-		return err
-	} else {
-		t.gsClient = cli
-		return nil
-	}
+	return ctx
 }
 
-// parseUri parses a GCS URI and returns the bucket and object names.
-func parseUri(uri string) (bucket string, object string, err error) {
-	// Get bucket and object from path
-	if Url, er := url.Parse(uri); er != nil {
-		return "", "", er
-	} else {
-		return Url.Host, Url.Path[1:], nil
+// parseURI parses a gs:// or gcs:// URI and returns the bucket name and optional object path.
+func parseURI(rawURI string) (bucket, object string, err error) {
+	if rawURI == "" {
+		return "", "", fmt.Errorf("empty gcs uri")
 	}
+	u, err := url.Parse(rawURI)
+	if err != nil {
+		return "", "", fmt.Errorf("parse gcs uri %q: %w", rawURI, err)
+	}
+	if u.Scheme != "gs" && u.Scheme != "gcs" {
+		return "", "", fmt.Errorf("unsupported gcs uri scheme %q in %q", u.Scheme, rawURI)
+	}
+	if u.Host == "" {
+		return "", "", fmt.Errorf("missing bucket name in gcs uri %q", rawURI)
+	}
+	object = strings.TrimPrefix(u.Path, "/")
+	if strings.ContainsRune(object, '\x00') {
+		return "", "", fmt.Errorf("invalid null byte in gcs object path %q", rawURI)
+	}
+	return u.Host, object, nil
+}
+
+// parseObjectURI parses a gs:// or gcs:// URI and requires a non-empty object path.
+func parseObjectURI(rawURI string) (bucket, object string, err error) {
+	bucket, object, err = parseURI(rawURI)
+	if err != nil {
+		return "", "", err
+	}
+	if object == "" {
+		return "", "", fmt.Errorf("missing object name in gcs uri %q", rawURI)
+	}
+	return bucket, object, nil
 }

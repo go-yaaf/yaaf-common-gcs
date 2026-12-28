@@ -64,16 +64,15 @@ defer store.Close()
 You can get a file handle and write data to it. The file will be created if it doesn't exist.
 
 ```go
+ctx := context.Background()
+
 // Get a file handle
-file, err := files.GetFile("gs://my-awesome-bucket/my-folder/hello.txt")
-if err != nil {
-    // Handle error
-}
+file := gcsfilestore.NewGcsFile("gs://my-awesome-bucket/my-folder/hello.txt")
 defer file.Close()
 
 // Write content to the file
 content := []byte("Hello, Google Cloud Storage!")
-_, err = file.WriteAll(content)
+_, err := file.WriteAll(ctx, content)
 if err != nil {
     // Handle error
 }
@@ -84,15 +83,14 @@ if err != nil {
 Reading a file is just as straightforward.
 
 ```go
+ctx := context.Background()
+
 // Get a file handle
-file, err := files.GetFile("gs://my-awesome-bucket/my-folder/hello.txt")
-if err != nil {
-    // Handle error
-}
+file := gcsfilestore.NewGcsFile("gs://my-awesome-bucket/my-folder/hello.txt")
 defer file.Close()
 
 // Read the entire file content
-data, err := file.ReadAll()
+data, err := file.ReadAll(ctx)
 if err != nil {
     // Handle error
 }
@@ -104,11 +102,13 @@ fmt.Println(string(data)) // Output: Hello, Google Cloud Storage!
 You can list files within a file store's scope. The filter is a regular expression.
 
 ```go
+ctx := context.Background()
+
 store := gcsfilestore.NewGcsFileStore("gs://my-awesome-bucket/my-folder")
 defer store.Close()
 
 // List all .txt files in the store
-fileList, err := store.List(".*\\.txt$")
+fileList, err := store.List(ctx, ".*\\.txt$")
 if err != nil {
     // Handle error
 }
@@ -123,17 +123,32 @@ for _, file := range fileList {
 Deleting a file is a simple operation.
 
 ```go
+ctx := context.Background()
+
 // Get a file handle
-file, err := files.GetFile("gs://my-awesome-bucket/my-folder/hello.txt")
-if err != nil {
-    // Handle error
-}
+file := gcsfilestore.NewGcsFile("gs://my-awesome-bucket/my-folder/hello.txt")
 defer file.Close()
 
 // Delete the file
-if err = file.Delete(); err != nil {
+if err := file.Delete(ctx); err != nil {
     // Handle error
 }
+```
+
+### Configuration Options
+
+Both `NewGcsFile` and `NewGcsFileStore` accept functional options:
+
+- `gcsfilestore.WithClient(client)`: share a caller-managed `*storage.Client`. `Close()` will not close an injected client.
+- `gcsfilestore.WithMaxReadSize(limit)`: cap how many bytes `ReadAll` loads into memory. Defaults to `gcsfilestore.DefaultMaxReadSize` (100 MiB) and returns `gcsfilestore.ErrFileTooLarge` (wrapped) when exceeded. Pass `<= 0` to disable the limit. When set on a store, `List` propagates the limit to returned `IFile` instances.
+
+```go
+store := gcsfilestore.NewGcsFileStore(
+    "gs://my-awesome-bucket/my-folder",
+    gcsfilestore.WithClient(sharedClient),
+    gcsfilestore.WithMaxReadSize(10<<20), // 10 MiB
+)
+defer store.Close()
 ```
 
 ## Testing Locally
